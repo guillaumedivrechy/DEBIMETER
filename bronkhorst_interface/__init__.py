@@ -15,6 +15,7 @@ Exemples d'utilisation:
 
 from bronkhorst_interface.flowmeter import BronkhorstFlowmeter
 from bronkhorst_interface.models import FlowData, DeviceInfo, FlowmeterConfig
+from bronkhorst_interface.constants import DDEParameter, FlowUnit
 from bronkhorst_interface.exceptions import (
     BronkhorstError,
     ConnectionError,
@@ -30,6 +31,8 @@ __all__ = [
     "FlowData",
     "DeviceInfo",
     "FlowmeterConfig",
+    "DDEParameter",
+    "FlowUnit",
     "BronkhorstError",
     "ConnectionError",
     "CommunicationError",

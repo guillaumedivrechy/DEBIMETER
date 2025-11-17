@@ -29,7 +29,8 @@ from bronkhorst_interface.constants import (
     TemperatureUnit,
     PressureUnit,
     FlowmeterStatus,
-    ProParParameter,
+    DDEParameter,
+    DeviceDefaults,
     CommunicationDefaults,
     LoggingConfig,
 )
@@ -231,16 +232,26 @@ class BronkhorstFlowmeter:
         self._ensure_connected()
 
         try:
-            # Lecture du débit mesuré (en % de la capacité)
-            flow_percentage = self._read_parameter(ProParParameter.MEASURE_FLOW)
+            # Lecture du débit mesuré (échelle Bronkhorst: 0-32000 = 0-100%)
+            # Référence: Code fournisseur, propriété measure
+            flow_raw = self._instrument.readParameter(DDEParameter.MEASURE)
+
+            if flow_raw is None:
+                raise DataAcquisitionError("Aucune donnée reçue du débimètre", data_type='flow')
+
+            # Conversion 0-32000 -> pourcentage
+            flow_percentage = (flow_raw / DeviceDefaults.BRONKHORST_SCALE_MAX) * 100.0
 
             # Conversion en valeur absolue
             flow_value = (flow_percentage / 100.0) * self._device_info.capacity
 
             # Lecture du setpoint si disponible
+            setpoint_raw = None
             setpoint_percentage = None
             try:
-                setpoint_percentage = self._read_parameter(ProParParameter.SETPOINT_FLOW)
+                setpoint_raw = self._instrument.readParameter(DDEParameter.SETPOINT)
+                if setpoint_raw is not None:
+                    setpoint_percentage = (setpoint_raw / DeviceDefaults.BRONKHORST_SCALE_MAX) * 100.0
             except Exception:
                 # Le setpoint n'est pas disponible sur les débimètres (seulement contrôleurs)
                 pass
@@ -258,11 +269,13 @@ class BronkhorstFlowmeter:
 
             self._logger.debug(
                 f"Débit lu: {flow_value:.3f} {self._device_info.capacity_unit.value} "
-                f"({flow_percentage:.2f}%)"
+                f"({flow_percentage:.2f}% | raw: {flow_raw}/32000)"
             )
 
             return flow_data
 
+        except DataAcquisitionError:
+            raise
         except Exception as e:
             raise DataAcquisitionError(
                 f"Erreur lors de la lecture du débit: {str(e)}",
@@ -288,10 +301,13 @@ class BronkhorstFlowmeter:
         self._ensure_connected()
 
         try:
-            temperature = self._read_parameter(ProParParameter.MEASURE_TEMPERATURE)
+            temperature = self._instrument.readParameter(DDEParameter.TEMPERATURE)
+
+            if temperature is None:
+                raise DataAcquisitionError("Aucune donnée de température reçue", data_type='temperature')
 
             temp_data = TemperatureData(
-                temperature=temperature,
+                temperature=float(temperature),
                 unit=TemperatureUnit.CELSIUS
             )
 
@@ -299,6 +315,8 @@ class BronkhorstFlowmeter:
 
             return temp_data
 
+        except DataAcquisitionError:
+            raise
         except Exception as e:
             raise DataAcquisitionError(
                 f"Erreur lors de la lecture de la température: {str(e)}",
@@ -324,10 +342,13 @@ class BronkhorstFlowmeter:
         self._ensure_connected()
 
         try:
-            pressure = self._read_parameter(ProParParameter.MEASURE_PRESSURE)
+            pressure = self._instrument.readParameter(DDEParameter.PRESSURE)
+
+            if pressure is None:
+                raise DataAcquisitionError("Aucune donnée de pression reçue", data_type='pressure')
 
             pressure_data = PressureData(
-                pressure=pressure,
+                pressure=float(pressure),
                 unit=PressureUnit.BAR
             )
 
@@ -335,6 +356,8 @@ class BronkhorstFlowmeter:
 
             return pressure_data
 
+        except DataAcquisitionError:
+            raise
         except Exception as e:
             raise DataAcquisitionError(
                 f"Erreur lors de la lecture de la pression: {str(e)}",
@@ -411,14 +434,23 @@ class BronkhorstFlowmeter:
             # Conversion en pourcentage
             setpoint_percentage = (setpoint / self._device_info.capacity) * 100.0
 
+            # Conversion en échelle Bronkhorst (0-32000)
+            # Référence: Code fournisseur, propriété setpoint
+            setpoint_raw = int((setpoint_percentage / 100.0) * DeviceDefaults.BRONKHORST_SCALE_MAX)
+
             # Écriture du setpoint
-            self._write_parameter(ProParParameter.SETPOINT_FLOW, setpoint_percentage)
+            success = self._instrument.writeParameter(DDEParameter.SETPOINT, setpoint_raw)
+
+            if not success:
+                raise CommunicationError("Échec de l'écriture du setpoint", command="set_setpoint")
 
             self._logger.info(
                 f"Consigne définie: {setpoint:.3f} {self._device_info.capacity_unit.value} "
-                f"({setpoint_percentage:.2f}%)"
+                f"({setpoint_percentage:.2f}% | raw: {setpoint_raw}/32000)"
             )
 
+        except CommunicationError:
+            raise
         except Exception as e:
             raise CommunicationError(
                 f"Erreur lors de la définition de la consigne: {str(e)}",
@@ -524,8 +556,13 @@ class BronkhorstFlowmeter:
             CommunicationError: Si la vérification échoue
         """
         try:
-            # Tentative de lecture du numéro de série
-            self._instrument.read(ProParParameter.SERIAL_NUMBER)
+            # Tentative de lecture de l'ID (paramètre DDE 1 du code fournisseur)
+            # Référence: propriété id dans le code fournisseur
+            device_id = self._instrument.readParameter(1)
+            if device_id is None:
+                raise CommunicationError("Aucune réponse du débimètre")
+        except CommunicationError:
+            raise
         except Exception as e:
             raise CommunicationError(
                 f"Impossible de communiquer avec le débimètre: {str(e)}"
@@ -542,12 +579,14 @@ class BronkhorstFlowmeter:
             CommunicationError: Si la lecture échoue
         """
         try:
-            serial_number = str(self._instrument.read(ProParParameter.SERIAL_NUMBER))
-            model = str(self._instrument.read(ProParParameter.MODEL_NUMBER))
-            fluid_name = str(self._instrument.read(ProParParameter.FLUID_NAME))
-            capacity = float(self._instrument.read(ProParParameter.CAPACITY_FLOW))
+            # Utilisation des paramètres DDE du code fournisseur
+            serial_number = str(self._instrument.readParameter(DDEParameter.SERIAL_NUMBER) or "Unknown")
+            model = str(self._instrument.readParameter(DDEParameter.MODEL_NUMBER) or "M15-AAD-HH-0-8")
+            fluid_name = str(self._instrument.readParameter(DDEParameter.FLUID_NAME) or "Air")
+            capacity = float(self._instrument.readParameter(DDEParameter.CAPACITY) or 10.0)
 
             # Détermination de l'unité (simplifié - à adapter selon le débimètre)
+            # Pour le M15-AAD-HH-0-8, typiquement en litres/minute
             unit = FlowUnit.L_PER_MIN
 
             device_info = DeviceInfo(
@@ -622,8 +661,10 @@ class BronkhorstFlowmeter:
             CommunicationError: Si la lecture échoue
         """
         try:
-            status_value = int(self._read_parameter(ProParParameter.STATUS))
-            return FlowmeterStatus(status_value)
+            status_value = self._instrument.readParameter(DDEParameter.STATUS)
+            if status_value is not None:
+                return FlowmeterStatus(int(status_value))
+            return FlowmeterStatus.OK
         except (ValueError, KeyError):
             # Si le statut est inconnu, retourner OK par défaut
             return FlowmeterStatus.OK
